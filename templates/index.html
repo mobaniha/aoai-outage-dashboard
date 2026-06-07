@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flink Outage Detector - Live</title>
+  <script src="https://d3js.org/d3.v7.min.js"></script>
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot pulse"></span>
+      <h1>Outage Detector</h1>
+      <span class="sub">live pipeline</span>
+    </div>
+    <div class="legend" id="legend"></div>
+    <div class="status">
+      <label class="model-pick">
+        <span>model</span>
+        <select id="model-select"><option value="all">All models</option></select>
+      </label>
+      <span id="job"></span>
+      <span id="conn" title="SSE connection">&#9679;</span>
+    </div>
+  </header>
+
+  <main>
+    <div id="graph-wrap">
+      <svg id="graph"></svg>
+    </div>
+
+    <section id="panel">
+      <div class="panel-head">
+        <div class="panel-title-wrap">
+          <h2 id="panel-title">Select a stream</h2>
+          <span id="panel-sub"></span>
+        </div>
+        <span id="counts"></span>
+      </div>
+      <div id="records"><em class="hint">Click any node for details &middot; drag nodes to rearrange &middot; tapped streams show live records.</em></div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="insight-col">
+      <h3>Events <span class="muted">recent</span></h3>
+      <ul id="events"></ul>
+    </div>
+    <div class="insight-col">
+      <h3>Component status <span class="muted">live</span></h3>
+      <ul id="status"></ul>
+    </div>
+  </footer>
+
+  <script src="/static/graph.js"></script>
+</body>
+</html>

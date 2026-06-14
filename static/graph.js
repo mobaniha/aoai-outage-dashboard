@@ -19,15 +19,18 @@ const NODE_W = 168, NODE_H = 60, COL_GAP = 70, ROW_GAP = 26;
 const MARGIN = { top: 40, right: 60, bottom: 40, left: 60 };
 
 const svg = d3.select("#graph");
-let gEdges, gParticles, gNodes;
+let gViewport, gEdges, gParticles, gNodes;
+let zoom = null;
 let nodeById = new Map();
 let edgePaths = new Map();     // "from->to" -> path DOM node
 let layout = null;            // cached positions by id
 let selectedTap = null;
 let selectedModel = "all";
 let selectedId = null;
+let selectedNode = null;
 let knownModels = [];
 let dragMoved = false;
+let drawerOpen = false;
 let latest = { events: [], status: [] };
 
 function initSvg() {
@@ -41,10 +44,32 @@ function initSvg() {
   const f = defs.append("filter").attr("id", "shadow").attr("height", "150%");
   f.append("feDropShadow").attr("dx", 0).attr("dy", 2)
     .attr("stdDeviation", 3).attr("flood-color", "#000").attr("flood-opacity", 0.4);
-  gEdges = svg.append("g").attr("class", "edges");
-  gParticles = svg.append("g").attr("class", "particles");
-  gNodes = svg.append("g").attr("class", "nodes");
+
+  // Everything that pans/zooms lives inside a single viewport group.
+  gViewport = svg.append("g").attr("class", "viewport");
+  gEdges = gViewport.append("g").attr("class", "edges");
+  gParticles = gViewport.append("g").attr("class", "particles");
+  gNodes = gViewport.append("g").attr("class", "nodes");
+
+  // Wheel-zoom + drag-to-pan, just like the Flink web UI. Node drags stop
+  // propagation so they don't pan the canvas.
+  zoom = d3.zoom()
+    .scaleExtent([0.2, 4])
+    .on("zoom", ev => gViewport.attr("transform", ev.transform));
+  svg.call(zoom).on("dblclick.zoom", null);
+
   buildLegend();
+  wireZoomControls();
+}
+
+function wireZoomControls() {
+  const bind = (id, fn) => {
+    const el = document.getElementById(id);
+    if (el) el.onclick = fn;
+  };
+  bind("zoom-in", () => svg.transition().duration(180).call(zoom.scaleBy, 1.3));
+  bind("zoom-out", () => svg.transition().duration(180).call(zoom.scaleBy, 1 / 1.3));
+  bind("zoom-reset", () => svg.transition().duration(250).call(zoom.transform, d3.zoomIdentity));
 }
 
 function buildLegend() {
@@ -110,11 +135,14 @@ function edgePath(s, t) {
 
 function nodeSeverity(v) {
   // Highest severity among insights that reference this component/model.
+  // Insights are keyed by stream name, so match on the node's tap first, then
+  // fall back to the display name appearing in the text.
   let best = null;
   const name = v.display.toLowerCase();
   const scan = i => {
-    if (i.text.toLowerCase().includes(name) ||
-        (i.component && i.component === v.display)) {
+    if ((v.tap && i.component === v.tap) ||
+        (i.component && i.component === v.display) ||
+        (i.text && i.text.toLowerCase().includes(name))) {
       if (!best || SEV_RANK[i.sev] > SEV_RANK[best]) best = i.sev;
     }
   };
@@ -174,13 +202,26 @@ function render(topology) {
   merged.select("rect.accent").attr("fill", v => CATEGORY_COLOR[v.category] || CATEGORY_COLOR.other);
   merged.select("circle.sevdot")
     .attr("fill", v => { const s = nodeSeverity(v); return s ? SEV_COLOR[s] : "#2b3947"; });
-  merged.select("text.t-title").text(v => v.display);
+  // Title budget: card width minus left padding and the severity dot gutter.
+  merged.select("text.t-title").text(v => trunc(prettyLabel(v), 18));
   merged.select("text.t-desc").text(v => trunc(v.desc, 26));
   merged.select("text.t-counts").text(v => `in ${fmt(v.in)}  ·  out ${fmt(v.out)}`);
   merged.select("title").text(v => `${v.display}\n${v.desc}\nin ${fmt(v.in)} / out ${fmt(v.out)}`
     + (v.tap ? "\n(click to browse records · drag to move)" : "\n(click for status · drag to move)"));
 
   node.exit().remove();
+}
+
+/* Friendly node label: collapse long file/path source names to something that
+ * fits the card (full name stays in the tooltip + side panel). */
+function prettyLabel(v) {
+  const d = v.display || "";
+  const m = d.match(/^(file|kafka|eventhub|source|sink)[-:\s]/i);
+  if (m && (d.includes("/") || d.includes("\\") || d.length > 22)) {
+    const tail = d.split(/[\\/]/).pop() || d;
+    return `${m[1].toLowerCase()}: ${tail}`;
+  }
+  return d;
 }
 
 /* ---- drag to reposition (positions persist across SSE updates) ---- */
@@ -235,24 +276,70 @@ function animateParticles() {
 /* ---- record browsing ---- */
 function onNodeClick(v) {
   selectedId = v.id;
+  selectedNode = v;
   gNodes.selectAll("g.node").classed("selected", n => n.id === selectedId);
   document.getElementById("panel-title").textContent = v.display;
-  if (v.tap) {
-    selectedTap = v.tap;
-    document.getElementById("panel-sub").textContent = v.desc || "";
+  document.getElementById("panel-sub").textContent = v.desc || "";
+  // Reveal the live-insight action for whichever node is selected.
+  const btn = document.getElementById("insight-btn");
+  if (btn) btn.hidden = false;
+  if (drawerOpen) renderDrawer();
+  // Try to tail records for any stream this node maps to. Fall back to the
+  // node's raw base name so chained/renamed operators still resolve, and to a
+  // component-status view when nothing was sampled.
+  selectedTap = v.tap || v.base || null;
+  if (selectedTap) {
     refreshRecords();
   } else {
-    selectedTap = null;
     showComponentInfo(v);
   }
+}
+
+/* Empty-records helper: tell the user which streams DO have sampled data, so a
+ * stream/operator-name mismatch with the running job is obvious and clickable. */
+function showNoRecords(el) {
+  document.getElementById("counts").textContent = "";
+  el.innerHTML = '<em class="hint">No records sampled yet for this stream\u2026</em>';
+  fetch("/debug/streams")
+    .then(r => r.json())
+    .then(info => {
+      const live = Object.entries(info.ingested_streams || {})
+        .filter(([, n]) => n > 0)
+        .sort((a, b) => b[1] - a[1]);
+      if (!live.length) {
+        el.innerHTML = '<em class="hint">No records have been pushed to any stream yet. '
+          + 'Is the job\u2019s StreamTapSink running?</em>';
+        return;
+      }
+      const items = live.map(([name, n]) =>
+        `<li><button class="stream-link" data-stream="${escapeHtml(name)}">`
+        + `${escapeHtml(name)}</button> <span class="dim">${n} record(s)</span></li>`).join("");
+      el.innerHTML = '<div class="no-rec">'
+        + '<em class="hint">This node has no sampled records. Streams currently carrying data:</em>'
+        + `<ul class="stream-list">${items}</ul></div>`;
+      el.querySelectorAll(".stream-link").forEach(b => {
+        b.onclick = () => {
+          const name = b.dataset.stream;
+          const node = [...nodeById.values()].find(n => (n.tap || n.base) === name);
+          if (node) onNodeClick(node);
+          else { selectedTap = name; selectedNode = null; refreshRecords(); }
+        };
+      });
+    })
+    .catch(() => {
+      el.innerHTML = '<em class="hint">No records sampled yet for this stream.</em>';
+    });
 }
 
 function showComponentInfo(v) {
   document.getElementById("panel-sub").textContent = v.desc || "";
   document.getElementById("counts").textContent = `in ${fmt(v.in)} · out ${fmt(v.out)}`;
-  const lines = (latest.status || []).filter(s => s.component === v.display);
-  const ev = (latest.events || []).filter(e =>
-    e.text.toLowerCase().includes(v.display.toLowerCase()));
+  const name = v.display.toLowerCase();
+  const matches = i => (v.tap && i.component === v.tap)
+    || (i.component && i.component === v.display)
+    || (i.text && i.text.toLowerCase().includes(name));
+  const lines = (latest.status || []).filter(matches);
+  const ev = (latest.events || []).filter(matches);
   const body = [...lines.map(s => ({ sev: s.sev, text: s.text })),
                 ...ev.map(e => ({ sev: e.sev, text: e.text }))];
   const html = body.length
@@ -265,6 +352,53 @@ function showComponentInfo(v) {
 function selectStream(tap, display) {
   const v = [...nodeById.values()].find(n => n.tap === tap);
   if (v) onNodeClick(v);
+}
+
+/* ---- live insight drawer (per-component) ---- */
+function openDrawer() {
+  if (!selectedNode) return;
+  drawerOpen = true;
+  const d = document.getElementById("insight-drawer");
+  if (d) d.hidden = false;
+  renderDrawer();
+}
+
+function closeDrawer() {
+  drawerOpen = false;
+  const d = document.getElementById("insight-drawer");
+  if (d) d.hidden = true;
+}
+
+function renderDrawer() {
+  if (!drawerOpen || !selectedNode) return;
+  const v = nodeById.get(selectedId) || selectedNode;
+  const name = (v.display || "").toLowerCase();
+  document.getElementById("drawer-title").textContent = v.display;
+  document.getElementById("drawer-sub").textContent =
+    (v.desc || v.category || "") + (v.tap ? " · tap: " + v.tap : "");
+
+  // Headline metrics for this box.
+  const metrics = [
+    ["in", fmt(v.in)], ["out", fmt(v.out)], ["rate/s", fmt(v.rate || 0)],
+    ["category", v.category || "—"],
+  ];
+  document.getElementById("drawer-metrics").innerHTML = metrics.map(([k, val]) =>
+    `<div class="metric"><span class="m-k">${k}</span><span class="m-v">${escapeHtml(String(val))}</span></div>`
+  ).join("");
+
+  // Status + events that reference this component/stream.
+  const matches = i => (i.component && i.component === v.display)
+    || (i.text && i.text.toLowerCase().includes(name))
+    || (v.tap && i.component === v.tap);
+  const status = (latest.status || []).filter(matches);
+  const events = (latest.events || []).filter(matches);
+
+  document.getElementById("drawer-status").innerHTML = status.length
+    ? status.map(s => `<li class="${s.sev}">${escapeHtml(s.text)}</li>`).join("")
+    : '<li class="muted-li">No live status for this component yet.</li>';
+  document.getElementById("drawer-events").innerHTML = events.length
+    ? events.map(e => `<li class="${e.sev}">${escapeHtml(e.text)}</li>`).join("")
+    : '<li class="muted-li">No recent events for this component.</li>';
 }
 
 function refreshRecords() {
@@ -316,7 +450,14 @@ function renderRecordsTable(rows) {
     return Object.assign({ ts: x && x.ts ? x.ts : null }, rec || {});
   });
   if (!flat.length) {
-    el.innerHTML = '<em class="hint">No records sampled yet for this stream.</em>';
+    // No samples for this stream — fall back to live component status when the
+    // clicked node isn't an explicitly tapped record stream.
+    const fresh = (selectedId && nodeById.get(selectedId)) || selectedNode;
+    if (fresh && !fresh.tap) {
+      showComponentInfo(fresh);
+    } else {
+      showNoRecords(el);
+    }
     return;
   }
   const present = new Set();
@@ -334,8 +475,19 @@ function renderRecordsTable(rows) {
     return `<tr title="${full}">${cols.map(c =>
       `<td class="col-${c}">${cellHtml(c, r[c])}</td>`).join("")}</tr>`;
   }).join("");
-  el.innerHTML = `<table class="rec-table">${colgroup}${head}<tbody>${body}</tbody></table>`;
+
+  // Skip the rebuild when nothing changed, so the per-second SSE refresh no
+  // longer flickers the table or fights the user's scroll/column dragging.
+  const signature = selectedTap + "|" + cols.join(",") + "|" + body.length + "|"
+    + (flat[0] ? JSON.stringify(flat[0]) : "");
   document.getElementById("counts").textContent = `${flat.length} record(s)`;
+  if (el._sig === signature && el.querySelector("table")) return;
+  if (document.body.classList.contains("col-resizing")) return;
+
+  const scrollTop = el.scrollTop;
+  el.innerHTML = `<table class="rec-table">${colgroup}${head}<tbody>${body}</tbody></table>`;
+  el.scrollTop = scrollTop;
+  el._sig = signature;
   attachColumnResizers(el);
 }
 
@@ -459,6 +611,7 @@ function connect() {
 }
 
 function refreshPanel() {
+  if (drawerOpen) renderDrawer();
   if (selectedTap) { refreshRecords(); return; }
   if (selectedId) {
     const v = nodeById.get(selectedId);
@@ -474,6 +627,20 @@ document.getElementById("model-select").addEventListener("change", e => {
     .attr("fill", v => { const s = nodeSeverity(v); return s ? SEV_COLOR[s] : "#2b3947"; });
   refreshPanel();
 });
+document.getElementById("insight-btn").addEventListener("click", openDrawer);
+document.getElementById("drawer-close").addEventListener("click", closeDrawer);
+document.addEventListener("keydown", e => { if (e.key === "Escape") closeDrawer(); });
+
+const componentCol = document.getElementById("component-status-col");
+const componentToggle = document.getElementById("toggle-component-status");
+if (componentCol && componentToggle) {
+  componentToggle.addEventListener("click", () => {
+    const hidden = componentCol.classList.toggle("collapsed");
+    componentToggle.textContent = hidden ? "Show component panel" : "Hide component panel";
+    componentToggle.title = componentToggle.textContent;
+  });
+}
+
 initSvg();
 connect();
 setInterval(animateParticles, 1000);

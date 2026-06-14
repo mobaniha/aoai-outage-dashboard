@@ -1,273 +1,249 @@
 """
-Threshold-aware insight engine. Mirrors the Java detector constants so the UI can
-surface near-misses and recoveries (not just hard alerts):
+Schema-driven insight engine.
 
-  - "p95 elevated 2.4x baseline but under 3x threshold"
-  - "p95 spiked 4x baseline, recovered"
-  - "7 5xx (6%) - climbing but below 10% threshold"
+Unlike the previous AOAI-specific version, this engine makes no assumptions about
+stream names. It inspects whatever records the running Flink job pushes via
+StreamTapSink (POST /ingest/<stream>) and derives, per stream:
 
-Fed by StreamTapSink pushes for the 'latency-1min-p95' and 'error-rate-detector'
-streams via InsightEngine.observe(stream, message).
+  * status  - one rolling line PER (stream, entity), refreshed every few seconds
+              from live tapped data, so every tapped box reports what it is
+              currently doing even when nothing is wrong.
+  * events  - notable, time-limited transitions: a stream going unhealthy/erroring
+              (breach) and later recovering, emitted only on state change so busy
+              streams don't flood the feed.
+
+"Entity" is the natural per-row grouping key (service / model / deployment), so
+the model dropdown filters by it. Severity is inferred generically from common
+health fields (severity, status, healthy/bad, isError, errorCount) and from
+p95-vs-baseline elevation when those fields are present.
 """
 import time
 import threading
 import collections
 
-# --- mirror EventHubConsumer constants ---
-BASELINE_FLOOR_MS = 1000.0
-WARN_FACTOR = 3.0
-CRIT_FACTOR = 5.0
-EMA_ALPHA = 0.2
+# Fields that identify the logical entity a record belongs to (first match wins).
+ENTITY_KEYS = ("service", "model", "modelDeploymentName", "deployment", "name")
 
-ERROR_WARN_RATIO = 0.10
-ERROR_CRIT_RATIO = 0.25
-ERROR_MIN_VOL = 20
+# Numeric latency-ish fields we know how to summarize.
+LATENCY_KEYS = ("p95Ms", "latencyMs", "meanMs", "durationMs")
+
+# Status strings that indicate trouble.
+BAD_STATUS = {"CRIT", "CRITICAL", "DOWN", "UNHEALTHY", "BAD", "ALERT", "ALERTING", "FIRING"}
+
+SEV_RANK = {"ok": 0, "info": 1, "watch": 2, "warn": 3, "critical": 4}
 
 EVENT_TTL_S = 150          # notable events linger this long
-MAX_EVENTS = 60
-PERIODIC_EVERY_TICKS = 4   # emit per-component status every N ticks (~4s)
-ROLL_WINDOW_S = 60         # rolling window for live per-model stats
-SILENCE_WARN_S = 600       # 10 min, matches VOLUME_DROP_WARN_MIN
+MAX_EVENTS = 80
+PERIODIC_EVERY_TICKS = 4   # rebuild per-component status every N ticks (~4s)
+ROLL_WINDOW_S = 60         # rolling window for live per-stream stats
+ACTIVE_TTL_S = 120         # entity/stream considered active if seen within this
+P95_ELEVATED_FACTOR = 1.5  # p95 >= 1.5x baseline -> "watch"
+
+
+def _to_float(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _entity_of(rec):
+    for k in ENTITY_KEYS:
+        if rec.get(k) not in (None, ""):
+            return str(rec[k])
+    return "all"
+
+
+def _percentile(values, q=0.95):
+    if not values:
+        return 0.0
+    s = sorted(values)
+    return s[min(len(s) - 1, int(q * len(s)))]
+
+
+def record_severity(rec):
+    """Infer a severity for a single record from common health-signal fields."""
+    sev = rec.get("severity")
+    if sev is not None:
+        u = str(sev).upper()
+        if "CRIT" in u:
+            return "critical"
+        if "WARN" in u:
+            return "warn"
+        if "INFO" in u:
+            return "info"
+
+    status = str(rec.get("status", "")).upper()
+    if status in BAD_STATUS:
+        return "critical" if ("CRIT" in status or status in ("DOWN", "FIRING")) else "warn"
+
+    if rec.get("bad") is True or rec.get("healthy") is False or rec.get("isError") is True:
+        return "warn"
+
+    ec = _to_float(rec.get("errorCount"))
+    if ec is not None and ec > 0:
+        return "watch"
+
+    p95 = _to_float(rec.get("p95Ms"))
+    base = _to_float(rec.get("baselineP95Ms"))
+    if p95 is not None and base and base > 0 and p95 >= P95_ELEVATED_FACTOR * base:
+        return "watch"
+
+    return "ok"
+
+
+def _metric_summary(rec):
+    """Build a short, human metric string from whatever fields a record has."""
+    parts = []
+    p95 = _to_float(rec.get("p95Ms"))
+    base = _to_float(rec.get("baselineP95Ms"))
+    if p95 is not None:
+        s = f"p95 {p95:.0f}ms"
+        if base and base > 0:
+            s += f" ({p95 / base:.1f}x baseline)"
+        parts.append(s)
+    mean = _to_float(rec.get("meanMs"))
+    if mean is not None:
+        parts.append(f"avg {mean:.0f}ms")
+    lat = _to_float(rec.get("latencyMs"))
+    if lat is not None and p95 is None:
+        parts.append(f"{lat:.0f}ms")
+    ec = _to_float(rec.get("errorCount"))
+    if ec is not None:
+        parts.append(f"{int(ec)} err")
+    cnt = _to_float(rec.get("count"))
+    if cnt is not None:
+        parts.append(f"n={int(cnt)}")
+    if rec.get("status"):
+        parts.append(str(rec["status"]))
+    return ", ".join(parts)
 
 
 class InsightEngine:
-    """
-    Maintains two kinds of insights:
-
-      * events  - notable, time-limited: threshold breaches, near-misses,
-                  recoveries, and alerts emitted by the job.
-      * status  - one rolling line PER COMPONENT, refreshed every few seconds
-                  from the live tapped data, so every box in the graph reports
-                  what it is currently doing even when nothing is wrong.
-    """
-
     def __init__(self):
         self.lock = threading.Lock()
-        # live per-model rolling samples: model -> deque[(ts, durMs, code)]
-        self.win = collections.defaultdict(lambda: collections.deque(maxlen=5000))
-        self.last_seen = {}                                    # model -> ts
-        self.ingest_ts = collections.deque(maxlen=20000)       # parsed-event timestamps
-        self.p95_hist = collections.defaultdict(lambda: collections.deque(maxlen=8))
-        self.recent_breach = collections.defaultdict(lambda: collections.deque(maxlen=6))
-        self.baseline = {}
-        self.prev_breach = {}
+        # stream -> deque[(ts, rec, entity)]
+        self.win = collections.defaultdict(lambda: collections.deque(maxlen=4000))
+        self.stream_last = {}                 # stream -> ts
+        self.entity_last = {}                 # entity -> ts
+        self.prev_sev = {}                    # (stream, entity) -> last severity
         self.events = collections.deque(maxlen=MAX_EVENTS)
-        self.status = {}                                       # (component, model) -> dict
-        self._active = []                                      # models seen in last cycle
+        self.status = {}                      # (stream, label) -> dict
+        self._active_entities = []
         self._tick = 0
 
     # ---- ingestion -------------------------------------------------------
     def observe(self, stream, msg):
-        rec = (msg or {}).get("record", {}) or {}
+        rec = (msg or {}).get("record", msg) or {}
+        if not isinstance(rec, dict):
+            rec = {}
         now = time.time()
+        entity = _entity_of(rec)
         with self.lock:
-            if stream == "parse-records":
-                self.ingest_ts.append(now)
-            elif stream == "filter-chatcompletions":
-                self._ingest_call(rec, now)
-            elif stream == "latency-1min-p95":
-                self._on_latency_window(rec)
-            elif stream == "error-rate-detector":
-                self._on_error_window(rec)
-            elif stream == "alert-sink":
-                self._on_alert(rec)
+            self.win[stream].append((now, rec, entity))
+            self.stream_last[stream] = now
+            self.entity_last[entity] = now
+            self._detect_transition(stream, rec, entity, now)
 
-    def _ingest_call(self, rec, now):
-        model = rec.get("modelDeploymentName", "unknown")
-        try:
-            dur = float(rec.get("durationMs", 0) or 0)
-            code = int(rec.get("resultSignature", 0) or 0)
-        except (TypeError, ValueError):
-            return
-        self.win[model].append((now, dur, code))
-        self.last_seen[model] = now
+    def _detect_transition(self, stream, rec, entity, now):
+        sev = record_severity(rec)
+        key = (stream, entity)
+        prev = self.prev_sev.get(key, "ok")
+        if SEV_RANK[sev] == SEV_RANK[prev]:
+            return  # no state change -> no event (avoids flooding)
+        label = entity if entity != "all" else "all"
+        metrics = _metric_summary(rec)
+        if SEV_RANK[sev] > SEV_RANK[prev] and sev in ("watch", "warn", "critical"):
+            tail = f" - {metrics}" if metrics else ""
+            self._push(sev, f"{label}: {stream} {sev.upper()}{tail}", entity, stream)
+        elif SEV_RANK[sev] < SEV_RANK[prev] and prev in ("warn", "critical"):
+            tail = f" - {metrics}" if metrics else ""
+            self._push("ok", f"{label}: {stream} recovered{tail}", entity, stream)
+        self.prev_sev[key] = sev
 
-    # ---- precise window-driven events ------------------------------------
-    def _on_latency_window(self, r):
-        model = r.get("model", "unknown")
-        try:
-            p95 = float(r.get("p95Ms", 0))
-        except (TypeError, ValueError):
-            return
-        base = max(self.baseline.get(model, BASELINE_FLOOR_MS), BASELINE_FLOOR_MS)
-        factor = p95 / base if base else 0.0
-        self.p95_hist[model].append(p95)
-        breach = p95 >= WARN_FACTOR * base
-        self.recent_breach[model].append(breach)
-
-        if breach:
-            sev = "critical" if p95 >= CRIT_FACTOR * base else "warn"
-            self._push(sev, f"{model}: p95 {p95:.0f}ms = {factor:.1f}x baseline {base:.0f}ms", model)
-            self.prev_breach[model] = True
-        else:
-            if self.prev_breach.get(model):
-                self._push("ok", f"{model}: latency recovered - p95 back to {p95:.0f}ms "
-                                  f"({factor:.1f}x baseline)", model)
-            elif factor >= 2.0:
-                self._push("watch", f"{model}: p95 elevated ({factor:.1f}x baseline) but under "
-                                    f"{WARN_FACTOR:.0f}x threshold", model)
-            self.prev_breach[model] = False
-            self.baseline[model] = max(EMA_ALPHA * p95 + (1 - EMA_ALPHA) * base, BASELINE_FLOOR_MS)
-
-    def _on_error_window(self, r):
-        model = r.get("model", "unknown")
-        try:
-            ratio = float(r.get("ratio", 0))
-            total = int(r.get("total", 0))
-            errs = int(r.get("errors", 0))
-        except (TypeError, ValueError):
-            return
-        if total >= ERROR_MIN_VOL and ratio >= ERROR_WARN_RATIO:
-            sev = "critical" if ratio >= ERROR_CRIT_RATIO else "warn"
-            self._push(sev, f"{model}: 5xx error rate {ratio * 100:.0f}% ({errs}/{total})", model)
-        elif errs > 0 and ratio < ERROR_WARN_RATIO:
-            tail = "" if total >= ERROR_MIN_VOL else f" (low volume {total})"
-            self._push("watch", f"{model}: {errs} 5xx ({ratio * 100:.0f}%) - climbing but below "
-                                f"{ERROR_WARN_RATIO * 100:.0f}% threshold{tail}", model)
-
-    def _on_alert(self, r):
-        sev = "critical" if r.get("severity") == "CRITICAL" else "warn"
-        msg = r.get("message")
-        if msg:
-            self._push(sev, f"ALERT: {msg}", r.get("model"))
-
-    # ---- periodic per-component status -----------------------------------
+    # ---- periodic per-stream status --------------------------------------
     def tick(self):
         with self.lock:
             self._tick += 1
             if self._tick % PERIODIC_EVERY_TICKS == 0:
                 self._emit_periodic()
 
-    def _recent(self, model, window=ROLL_WINDOW_S):
-        cutoff = time.time() - window
-        return [s for s in self.win[model] if s[0] >= cutoff]
-
-    @staticmethod
-    def _p95(durs):
-        if not durs:
-            return 0.0
-        s = sorted(durs)
-        return s[min(len(s) - 1, int(0.95 * len(s)))]
-
     def _emit_periodic(self):
         now = time.time()
-        self._active = [m for m, t in self.last_seen.items() if now - t < 120]
-        # Rebuild status fresh each cycle, keyed by (component, model-label).
-        # Label "all" is the cross-model aggregate; one label per active model.
+        self._active_entities = [e for e, t in self.entity_last.items()
+                                 if e != "all" and now - t < ACTIVE_TTL_S]
+        labels = ["all"] + sorted(self._active_entities)
         new_status = {}
-        for label in ["all"] + sorted(self._active):
-            for comp, sev, text in self._component_lines(label, now):
-                new_status[(comp, label)] = {
-                    "component": comp, "model": label, "sev": sev,
-                    "text": text, "ts": now,
-                }
+        for stream in list(self.win.keys()):
+            if now - self.stream_last.get(stream, 0) > ACTIVE_TTL_S:
+                continue
+            for label in labels:
+                line = self._summarize(stream, label, now)
+                if line:
+                    sev, text = line
+                    new_status[(stream, label)] = {
+                        "component": stream, "model": label,
+                        "sev": sev, "text": text, "ts": now,
+                    }
         self.status = new_status
 
-    def _component_lines(self, label, now):
-        """Return [(component, sev, text)] describing each box for one model label."""
-        active = self._active
-        if label == "all":
-            models = active
-            samples = [s for m in active for s in self._recent(m)]
-            rate = sum(1 for t in self.ingest_ts if t >= now - 10) / 10.0
-            mc = len(active)
-        else:
-            models = [label]
-            samples = self._recent(label)
-            rate = len(self._recent(label, 10)) / 10.0
-            mc = 1
-        lines = []
+    def _summarize(self, stream, label, now):
+        cutoff = now - ROLL_WINDOW_S
+        recent = [(t, r, e) for (t, r, e) in self.win[stream]
+                  if t >= cutoff and (label == "all" or e == label)]
+        if not recent:
+            return None
+        n = len(recent)
+        rate = sum(1 for t, _, _ in recent if t >= now - 10) / 10.0
 
-        # Source / ingest throughput.
-        lines.append(("EventHub-aoai", "info",
-                      f"ingesting ~{rate:.0f} rec/s; {mc} model(s) active" if label == "all"
-                      else f"{label}: ~{rate:.1f} rec/s"))
+        # Aggregate severity across the window.
+        sev = "ok"
+        for _, r, _ in recent:
+            rs = record_severity(r)
+            if SEV_RANK[rs] > SEV_RANK[sev]:
+                sev = rs
 
-        total = len(samples)
-        if total:
-            errs = sum(1 for _, _, c in samples if c >= 500)
-            ratio = errs / total
-            ok = sum(1 for _, _, c in samples if c == 200)
-            scope = f"across {mc} model(s)" if label == "all" else f"({label})"
-            lines.append(("filter-chatcompletions", "info",
-                          f"{total} ChatCompletions in {ROLL_WINDOW_S}s {scope}"))
-            lines.append(("filter-200", "info",
-                          f"{ok}/{total} succeeded ({ok / total * 100:.0f}% 200 OK)"))
-            esev = "warn" if ratio >= ERROR_WARN_RATIO else ("watch" if errs else "ok")
-            note = ("over threshold" if ratio >= ERROR_WARN_RATIO
-                    else (f"below {ERROR_WARN_RATIO * 100:.0f}% threshold" if errs else "no 5xx"))
-            lines.append(("error-rate-detector", esev,
-                          f"{errs} 5xx of {total} ({ratio * 100:.0f}%) - {note}"))
+        parts = [f"~{rate:.1f}/s", f"{n} rec/{ROLL_WINDOW_S}s"]
 
-            durs = [d for _, d, c in samples if c == 200]
-            if durs:
-                ref = (label if label != "all"
-                       else max(active, key=lambda m: len(self._recent(m)), default="unknown"))
-                p95 = self._p95(durs)
-                avg = sum(durs) / len(durs)
-                base = max(self.baseline.get(ref, BASELINE_FLOOR_MS), BASELINE_FLOOR_MS)
-                factor = p95 / base if base else 0
-                lsev = "warn" if p95 >= WARN_FACTOR * base else ("watch" if factor >= 2 else "ok")
-                lines.append(("latency-1min-p95", "info",
-                              f"{ref}: p95 {p95:.0f}ms, avg {avg:.0f}ms ({len(durs)} calls)"))
-                lines.append(("latency-detector", lsev,
-                              f"{ref}: p95 {factor:.1f}x baseline {base:.0f}ms"))
-        else:
-            lines.append(("error-rate-detector", "ok", "no recent traffic to evaluate"))
+        # Latency-style aggregate if any latency field is present.
+        for key in LATENCY_KEYS:
+            lat_vals = [_to_float(r.get(key)) for _, r, _ in recent
+                        if _to_float(r.get(key)) is not None]
+            if lat_vals:
+                p95 = _percentile(lat_vals, 0.95)
+                avg = sum(lat_vals) / len(lat_vals)
+                parts.append(f"{key.replace('Ms', '')} p95 {p95:.0f}ms / avg {avg:.0f}ms")
+                break
 
-        # Flapping: high->low->high oscillation.
-        unstable = [m for m in models if self._is_flapping(m)]
-        if unstable:
-            lines.append(("flapping-detector", "warn", f"oscillation in {', '.join(unstable)}"))
-        else:
-            lines.append(("flapping-detector", "ok", "stable - no oscillation"))
+        # Error / health rollups.
+        errs = sum(int(_to_float(r.get("errorCount")) or 0) for _, r, _ in recent)
+        is_errs = sum(1 for _, r, _ in recent if r.get("isError") is True)
+        bad = sum(1 for _, r, _ in recent if r.get("bad") is True or r.get("healthy") is False)
+        if errs:
+            parts.append(f"{errs} errors")
+        if is_errs:
+            parts.append(f"{is_errs}/{n} failed")
+        if bad:
+            parts.append(f"{bad} unhealthy")
 
-        # Volume drop: silence per relevant model.
-        relevant = [m for m in models if m in self.last_seen]
-        if relevant:
-            youngest = min(now - self.last_seen[m] for m in relevant)
-            stale = [m for m in relevant if now - self.last_seen[m] >= SILENCE_WARN_S]
-            if stale:
-                lines.append(("volume-drop-detector", "warn", f"silent: {', '.join(stale[:3])}"))
-            else:
-                tail = (f"{len(relevant)} model(s) active; " if label == "all" else "")
-                lines.append(("volume-drop-detector", "ok",
-                              f"{tail}last call {youngest:.0f}s ago"))
+        # Status distribution (e.g., NORMAL vs WARN).
+        statuses = [str(r.get("status")) for _, r, _ in recent if r.get("status")]
+        if statuses:
+            common = collections.Counter(statuses).most_common(1)[0]
+            if common[1] != n or common[0] not in ("NORMAL", "OK", "HEALTHY"):
+                parts.append(f"status {common[0]}")
 
-        # Alert sink summary (scoped to label).
-        def _hit(e):
-            return label == "all" or e.get("model") == label
-        crit = sum(1 for e in self.events
-                   if e["sev"] == "critical" and now - e["ts"] < EVENT_TTL_S and _hit(e))
-        warn = sum(1 for e in self.events
-                   if e["sev"] == "warn" and now - e["ts"] < EVENT_TTL_S and _hit(e))
-        asev = "critical" if crit else ("warn" if warn else "ok")
-        lines.append(("alert-sink", asev,
-                      f"{crit} critical / {warn} warning alerts in last {EVENT_TTL_S // 60}m"
-                      if (crit or warn) else "no active alerts"))
-        return lines
-
-    def _is_flapping(self, model):
-        h = list(self.recent_breach[model])
-        for i in range(len(h) - 2):
-            if h[i] and not h[i + 1] and h[i + 2]:
-                return True
-        return False
+        return sev, " · ".join(parts)
 
     # ---- helpers ---------------------------------------------------------
-    def _status(self, component, sev, text):
-        self.status[component] = {"component": component, "sev": sev,
-                                  "text": text, "ts": time.time()}
-
-    def _push(self, sev, text, model=None):
-        self.events.append({"sev": sev, "text": text, "model": model,
-                            "ts": time.time()})
+    def _push(self, sev, text, entity=None, component=None):
+        self.events.append({"sev": sev, "text": text, "model": entity,
+                            "component": component, "ts": time.time()})
 
     def current(self):
         with self.lock:
             now = time.time()
             events = [dict(e) for e in self.events if now - e["ts"] <= EVENT_TTL_S]
             status = [dict(s) for s in self.status.values()]
-            return {"events": events[-30:][::-1], "status": status,
-                    "models": sorted(self._active)}
-
+            return {"events": events[-40:][::-1], "status": status,
+                    "models": sorted(self._active_entities)}

@@ -26,34 +26,46 @@ app = Flask(__name__)
 
 # Per-stream ring buffers of recently sampled records (pushed by the job).
 RING = collections.defaultdict(lambda: collections.deque(maxlen=RING_SIZE))
+
 # Latest topology snapshot served to the browser.
 TOPO = {"vertices": [], "edges": [], "ts": 0, "error": None, "job": None}
 INS = InsightEngine()
 
 # Streams the job taps (RING keys). A vertex maps to one of these (after
 # stripping the Flink "Source: " / "Sink: " prefix) to enable record browsing.
+# This is only a hint set: the live RING keys (whatever the running job actually
+# pushes to /ingest/<stream>) are unioned in at poll time, so the dashboard
+# adapts to any job without code changes.
 TAPPED = {
     "parse-records", "filter-chatcompletions", "filter-200",
     "latency-1min-p95", "error-rate-detector", "alert-sink",
 }
 
 # Plumbing operators hidden from the graph (edges collapsed through them).
-HIDE_NAMES = {"watermarks", "parse-records"}
+HIDE_NAMES = {"watermarks"}
 
-# Logical category per stream (drives node styling on the frontend).
-CATEGORY = {
-    "EventHub-aoai": "source",
-    "filter-chatcompletions": "filter",
-    "filter-200": "filter",
-    "latency-1min-p95": "window",
-    "latency-detector": "detector",
-    "flapping-detector": "detector",
-    "error-rate-detector": "detector",
-    "volume-drop-detector": "detector",
-    "alert-sink": "sink",
-}
+# Keyword -> category rules, scanned in order against the operator name. Drives
+# node styling on the frontend and works for any job (not just the AOAI one).
+CATEGORY_RULES = [
+    ("sink", "sink"),
+    ("source", "source"),
+    ("file-", "source"),
+    ("kafka", "source"),
+    ("eventhub", "source"),
+    ("filter", "filter"),
+    ("normalize", "window"),
+    ("window", "window"),
+    ("classify", "detector"),
+    ("detector", "detector"),
+    ("incident", "detector"),
+    ("lifecycle", "detector"),
+    ("alert", "detector"),
+    ("page", "detector"),
+    ("warn", "detector"),
+]
 
-# Human-friendly descriptions per named stream/operator.
+# Optional human-friendly descriptions per named stream/operator (best-effort;
+# unknown operators simply have no description).
 DESCRIBE = {
     "EventHub-aoai": "Raw events polled from EventHub",
     "filter-chatcompletions": "Keep operationName = ChatCompletions_Create",
@@ -67,6 +79,14 @@ DESCRIBE = {
 }
 
 
+def categorize(base):
+    low = base.lower()
+    for kw, cat in CATEGORY_RULES:
+        if kw in low:
+            return cat
+    return "other"
+
+
 def base_name(name):
     for prefix in ("Source: ", "Sink: "):
         if name.startswith(prefix):
@@ -76,6 +96,30 @@ def base_name(name):
 
 def is_hidden(base):
     return base in HIDE_NAMES or base.startswith("tap-") or base.startswith("Print")
+
+
+def resolve_tap(name, base, streams):
+    """Map a vertex to a tapped stream name from the live set `streams`.
+
+    Matching is tolerant so node names line up with the StreamTapSink labels the
+    running job emits:
+      1. exact match on the base name or any chained "a -> b -> c" segment;
+      2. prefix/containment (e.g. operator "warn-window" -> stream
+         "warn-window-5m", or a stream that embeds the operator name).
+    Returns None when nothing plausibly matches (the UI then offers the live
+    stream list as a fallback).
+    """
+    segs = [base] + [s.strip() for s in
+                     name.replace("Source:", "").replace("Sink:", "").split("->")]
+    segs = [s for s in segs if s]
+    for s in segs:
+        if s in streams:
+            return s
+    for s in segs:
+        for st in streams:
+            if st.startswith(s) or s.startswith(st) or s in st or st in s:
+                return st
+    return None
 
 
 def collapse_edges(vertices, edges, hidden_ids):
@@ -123,6 +167,9 @@ def poll_loop():
             jid = running_job()
             plan = requests.get(f"{FLINK}/jobs/{jid}", timeout=3).json()
 
+            # Streams the running job is actually pushing records for.
+            tapped_streams = set(TAPPED) | set(RING.keys())
+
             raw_verts, hidden_ids = [], set()
             for v in plan["vertices"]:
                 base = base_name(v["name"])
@@ -138,8 +185,8 @@ def poll_loop():
                     "name": v["name"],
                     "base": base,
                     "display": base,
-                    "category": CATEGORY.get(base, "other"),
-                    "tap": base if base in TAPPED else None,
+                    "category": categorize(base),
+                    "tap": resolve_tap(v["name"], base, tapped_streams),
                     "status": v.get("status", ""),
                     "in": vin,
                     "out": vout,
@@ -182,14 +229,36 @@ def topology():
     return jsonify(TOPO)
 
 
+@app.route("/debug/streams")
+def debug_streams():
+    """List which RING keys currently hold sampled records and how many.
+
+    Use this to confirm what stream names the running job is actually pushing
+    to /ingest/<stream>, and which of them match the TAPPED set the UI expects.
+    """
+    counts = {k: len(v) for k, v in RING.items()}
+    return jsonify({
+        "ingested_streams": counts,
+        "tapped_expected": sorted(TAPPED),
+        "matching": sorted(set(counts) & TAPPED),
+        "unmatched_ingested": sorted(set(counts) - TAPPED),
+    })
+
+
 @app.route("/records/<stream>")
 def records(stream):
     model = request.args.get("model")
-    rows = list(RING[stream])
+    rows = list(RING.get(stream, ()))          # .get avoids creating phantom keys
     if model and model != "all":
         def _m(x):
             rec = x.get("record", x) if isinstance(x, dict) else {}
-            return rec.get("modelDeploymentName") == model
+            keys = ("service", "model", "modelDeploymentName", "deployment")
+            vals = [rec.get(k) for k in keys if rec.get(k) not in (None, "")]
+            # Keep stream-level/system records visible even when a model filter
+            # is selected, because many incident streams do not carry model keys.
+            if not vals:
+                return True
+            return model in vals
         rows = [x for x in rows if _m(x)]
     return jsonify(rows[-100:])
 

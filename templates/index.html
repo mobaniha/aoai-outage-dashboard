@@ -28,6 +28,11 @@
   <main>
     <div id="graph-wrap">
       <svg id="graph"></svg>
+      <div class="zoom-controls">
+        <button id="zoom-in" title="Zoom in">+</button>
+        <button id="zoom-out" title="Zoom out">&minus;</button>
+        <button id="zoom-reset" title="Reset view">&#8634;</button>
+      </div>
     </div>
 
     <section id="panel">
@@ -36,18 +41,50 @@
           <h2 id="panel-title">Select a stream</h2>
           <span id="panel-sub"></span>
         </div>
-        <span id="counts"></span>
+        <div class="panel-actions">
+          <span id="counts"></span>
+          <button id="insight-btn" class="insight-btn" type="button" hidden
+                  title="Open live insights for this component">
+            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">
+              <path fill="currentColor" d="M3 13h4v8H3v-8zm7-9h4v17h-4V4zm7 5h4v12h-4V9z"/>
+            </svg>
+            <span>Live insights</span>
+          </button>
+        </div>
       </div>
       <div id="records"><em class="hint">Click any node for details &middot; drag nodes to rearrange &middot; tapped streams show live records.</em></div>
     </section>
   </main>
 
+  <!-- Slide-in live insight tab for the selected component. -->
+  <aside id="insight-drawer" class="insight-drawer" hidden>
+    <div class="drawer-head">
+      <div>
+        <h3 id="drawer-title">Component</h3>
+        <span id="drawer-sub" class="muted"></span>
+      </div>
+      <button id="drawer-close" class="drawer-close" type="button" title="Close">&times;</button>
+    </div>
+    <div class="drawer-body">
+      <div class="drawer-metrics" id="drawer-metrics"></div>
+      <h4>Live status</h4>
+      <ul id="drawer-status" class="drawer-list"></ul>
+      <h4>Recent events</h4>
+      <ul id="drawer-events" class="drawer-list"></ul>
+    </div>
+  </aside>
+
   <footer>
     <div class="insight-col">
-      <h3>Events <span class="muted">recent</span></h3>
+      <h3>
+        Events <span class="muted">recent</span>
+        <button id="toggle-component-status" class="mini-btn" type="button" title="Hide component panel">
+          Hide component panel
+        </button>
+      </h3>
       <ul id="events"></ul>
     </div>
-    <div class="insight-col">
+    <div class="insight-col" id="component-status-col">
       <h3>Component status <span class="muted">live</span></h3>
       <ul id="status"></ul>
     </div>
